@@ -11,11 +11,14 @@ Cải tiến so với bản gốc:
   - Có thể lưu video output ra file
 
 Cách dùng:
-    python test_video.py                          ← dùng traffic.mp4 + model mặc định
+    python test_video.py                          ← dùng traffic.mp4 + model mặc định, chia 4 làn bởi 3 đường phối cảnh
     python test_video.py --video my_video.mp4
     python test_video.py --video v.mp4 --save     ← lưu kết quả ra output.mp4
-    python test_video.py --video v.mp4 --lanes 4  ← chia 4 làn
-    python test_video.py --wrong-lane 2           ← làn 2 là làn sai (default: làn 1)
+    python test_video.py --wrong-lane 2           ← làn 2 là làn sai (mặc định: làn 1)
+    python test_video.py --top-xs "0.46,0.50,0.54" --bottom-xs "0.12,0.60,0.90"
+        ← tự chỉnh vị trí 3 đường chia làn (tỉ lệ 0-1 theo chiều rộng khung hình,
+          tại đỉnh và đáy khung hình) để khớp với góc quay camera thực tế.
+          Số lượng giá trị trong --top-xs/--bottom-xs quyết định số làn (n giá trị → n+1 làn).
 """
 
 import cv2
@@ -85,19 +88,42 @@ def draw_wrong_lane_label(img, x1: int, y1: int, x2: int, y2: int):
                 font, font_scale, WRONG_LANE_COLOR, thickness, cv2.LINE_AA)
 
 
-def draw_lane_lines(frame, num_lanes: int, wrong_lane: int):
-    """Vẽ đường chia làn và nhãn làn phía trên."""
+def line_x_at_y(top_x: float, bottom_x: float, y: int, h: int) -> float:
+    """Nội suy toạ độ x của một đường chia làn phối cảnh tại độ cao y.
+    Đường thu hẹp dần về phía trên (y=0) và mở rộng dần về phía dưới (y=h)."""
+    t = y / h
+    return top_x + (bottom_x - top_x) * t
+
+
+def get_lane_perspective(center_x: int, center_y: int, top_xs: list, bottom_xs: list, h: int) -> int:
+    """Xác định số làn của 1 điểm (center_x, center_y) dựa theo các đường chia làn phối cảnh.
+    top_xs/bottom_xs: toạ độ x của từng đường chia tại y=0 và y=h (đã sort tăng dần)."""
+    lane_num = 1
+    for top_x, bottom_x in zip(top_xs, bottom_xs):
+        boundary_x = line_x_at_y(top_x, bottom_x, center_y, h)
+        if center_x > boundary_x:
+            lane_num += 1
+        else:
+            break
+    return lane_num
+
+
+def draw_lane_lines(frame, top_xs: list, bottom_xs: list, wrong_lane: int):
+    """Vẽ các đường chia làn dạng phối cảnh (thu hẹp ở trên, xoè rộng ở dưới) và nhãn làn."""
     h, w = frame.shape[:2]
-    lane_w = w // num_lanes
+    num_lanes = len(top_xs) + 1
 
-    for i in range(1, num_lanes):
-        x = lane_w * i
-        cv2.line(frame, (x, 0), (x, h), (0, 255, 0), 2)
+    # Vẽ từng đường chia làn (màu đỏ, thu hẹp dần về đỉnh khung hình)
+    for top_x, bottom_x in zip(top_xs, bottom_xs):
+        cv2.line(frame, (int(top_x), 0), (int(bottom_x), h), (0, 0, 255), 2)
 
-    # Nhãn tên làn
+    # Nhãn tên làn: đặt tại độ cao label_y, giữa 2 đường biên tại độ cao đó
+    label_y = 40
+    boundaries = [line_x_at_y(t, b, label_y, h) for t, b in zip(top_xs, bottom_xs)]
+    edges = [0.0] + boundaries + [float(w)]
     for i in range(num_lanes):
         lane_num = i + 1
-        cx = lane_w * i + lane_w // 2
+        cx = int((edges[i] + edges[i + 1]) / 2)
         label = f"Lane {lane_num}"
         if lane_num == wrong_lane:
             label += " [WRONG]"
@@ -130,7 +156,9 @@ def draw_stats(frame, fps: float, counts: dict, wrong_count: int):
 
 
 # ── Hàm chính ────────────────────────────────────────────────────────
-def run(video_path: str, model_path: str, num_lanes: int, wrong_lane: int, save: bool):
+def run(video_path: str, model_path: str, top_ratios: list, bottom_ratios: list, wrong_lane: int, save: bool):
+
+    num_lanes = len(top_ratios) + 1
 
     # Load model
     print(f"[INFO] Đang load model: {model_path}")
@@ -146,7 +174,10 @@ def run(video_path: str, model_path: str, num_lanes: int, wrong_lane: int, save:
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     orig_fps = cap.get(cv2.CAP_PROP_FPS)
-    lane_width = w // num_lanes
+
+    # Toạ độ x thực tế (pixel) của từng đường chia làn tại đỉnh (y=0) và đáy (y=h)
+    top_xs = [r * w for r in top_ratios]
+    bottom_xs = [r * w for r in bottom_ratios]
 
     print(f"[INFO] Video: {w}x{h} @ {orig_fps:.1f}fps  |  Làn sai: Lane {wrong_lane}/{num_lanes}")
     print("[INFO] Nhấn ESC hoặc Q để thoát")
@@ -172,7 +203,7 @@ def run(video_path: str, model_path: str, num_lanes: int, wrong_lane: int, save:
         results = model(frame, verbose=False)
 
         # ── Vẽ làn đường ────────────────────────────────────────────
-        draw_lane_lines(frame, num_lanes, wrong_lane)
+        draw_lane_lines(frame, top_xs, bottom_xs, wrong_lane)
 
         # ── Đếm xe ──────────────────────────────────────────────────
         counts = {}
@@ -187,9 +218,10 @@ def run(video_path: str, model_path: str, num_lanes: int, wrong_lane: int, save:
 
             color = CLASS_COLORS.get(cls_name, DEFAULT_COLOR)
 
-            # Tâm xe → xác định làn
+            # Tâm xe → xác định làn theo đường phối cảnh
             center_x = (x1 + x2) // 2
-            lane_num = min(center_x // lane_width + 1, num_lanes)
+            center_y = (y1 + y2) // 2
+            lane_num = get_lane_perspective(center_x, center_y, top_xs, bottom_xs, h)
             lane_text = f"Lane {lane_num}"
 
             is_wrong = (lane_num == wrong_lane)
@@ -250,10 +282,25 @@ def main():
     parser = argparse.ArgumentParser(description="Nhận diện xe + phát hiện sai làn")
     parser.add_argument("--video",      default="traffic.mp4",  help="Đường dẫn video (mặc định: traffic.mp4)")
     parser.add_argument("--model",      default=None,           help="Đường dẫn file best.pt (tự tìm nếu để trống)")
-    parser.add_argument("--lanes",      type=int, default=3,    help="Số làn đường (mặc định: 3)")
-    parser.add_argument("--wrong-lane", type=int, default=1,    help="Làn bị coi là sai (mặc định: 1, tức làn ngược chiều)")
+    parser.add_argument("--wrong-lane", type=int, default=1,    help="Làn bị coi là sai (mặc định: 1)")
     parser.add_argument("--save",       action="store_true",    help="Lưu kết quả ra output_detected.mp4")
+    parser.add_argument(
+        "--top-xs", type=str, default="0.46,0.50,0.54",
+        help="Toạ độ x (tỉ lệ 0-1 theo chiều rộng khung hình) của 3 đường chia làn tại ĐỈNH khung hình, "
+             "cách nhau bởi dấu phẩy. Mặc định 3 đường hội tụ gần giữa khung hình phía trên → chia 4 làn."
+    )
+    parser.add_argument(
+        "--bottom-xs", type=str, default="0.12,0.60,0.90",
+        help="Toạ độ x (tỉ lệ 0-1 theo chiều rộng khung hình) của 3 đường chia làn tại ĐÁY khung hình, "
+             "cách nhau bởi dấu phẩy. Mặc định xoè rộng ra 2 bên → chia 4 làn."
+    )
     args = parser.parse_args()
+
+    top_ratios = [float(x) for x in args.top_xs.split(",")]
+    bottom_ratios = [float(x) for x in args.bottom_xs.split(",")]
+    if len(top_ratios) != len(bottom_ratios):
+        print("[ERROR] --top-xs và --bottom-xs phải có cùng số lượng giá trị")
+        return
 
     # Tìm model
     model_path = args.model or find_model()
@@ -264,7 +311,8 @@ def main():
     run(
         video_path=args.video,
         model_path=model_path,
-        num_lanes=args.lanes,
+        top_ratios=top_ratios,
+        bottom_ratios=bottom_ratios,
         wrong_lane=args.wrong_lane,
         save=args.save,
     )
